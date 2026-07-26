@@ -1,0 +1,989 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, maximum-scale=1.0">
+  <title>Infinite 3D City Explorer - Solid Building Edition</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      background-color: #87CEEB;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+    
+    #ui-layer {
+      position: absolute;
+      top: 0; left: 0; width: 100%; height: 100%;
+      pointer-events: none;
+      z-index: 10;
+    }
+
+    /* ジョイスティック：左上、少し下側 */
+    #joystick-container {
+      position: absolute;
+      top: 150px;
+      left: 30px;
+      pointer-events: none;
+      will-change: transform;
+    }
+
+    #joystick-zone {
+      width: 140px;
+      height: 140px;
+      background: rgba(255, 255, 255, 0.2);
+      border: 2px solid rgba(255, 255, 255, 0.5);
+      border-radius: 50%;
+      position: relative;
+      pointer-events: auto;
+      touch-action: none;
+    }
+    
+    #joystick-knob {
+      width: 60px;
+      height: 60px;
+      background: rgba(255, 255, 255, 0.7);
+      border-radius: 50%;
+      position: absolute;
+      top: 40px;
+      left: 40px;
+      pointer-events: none;
+      box-shadow: 0 4px 8px rgba(0,0,0,0.3);
+      will-change: transform;
+    }
+
+    /* ボタン群：右側の中央付近、縦並び（上から：降りる、ジャンプ、ダッシュ） */
+    #buttons-container {
+      position: absolute;
+      top: 50%;
+      right: 30px;
+      transform: translateY(-50%);
+      display: flex;
+      flex-direction: column;
+      gap: 15px;
+      pointer-events: auto;
+    }
+
+    .action-btn {
+      width: 65px;
+      height: 65px;
+      background: rgba(0, 0, 0, 0.4);
+      color: white;
+      border: 2px solid rgba(255, 255, 255, 0.6);
+      border-radius: 50%;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      font-size: 14px;
+      font-weight: bold;
+      box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+      touch-action: manipulation;
+      will-change: background-color, transform;
+      cursor: pointer;
+    }
+    .action-btn:active, .btn-active-state {
+      background: rgba(255, 165, 0, 0.7) !important;
+      color: black;
+    }
+
+    #crosshair {
+      position: absolute;
+      top: 50%; left: 50%;
+      width: 6px; height: 6px;
+      background: white;
+      border-radius: 50%;
+      transform: translate(-50%, -50%);
+      pointer-events: none;
+      z-index: 5;
+    }
+    
+    #info-text {
+      position: absolute;
+      bottom: 20px; width: 100%;
+      text-align: center;
+      color: white;
+      font-size: 14px;
+      text-shadow: 1px 1px 2px black;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+
+  <div id="ui-layer">
+    <div id="joystick-container">
+      <div id="joystick-zone" class="ui-elem">
+        <div id="joystick-knob"></div>
+      </div>
+    </div>
+    
+    <div id="buttons-container">
+      <div id="btn-descend" class="action-btn ui-elem">降りる</div>
+      <div id="btn-jump" class="action-btn ui-elem">JUMP</div>
+      <div id="btn-dash" class="action-btn ui-elem">DASH</div>
+    </div>
+  </div>
+  <div id="crosshair"></div>
+  <div id="info-text">画面をスワイプして視点移動<br>ビルやオブジェクトには固い当たり判定があります</div>
+
+  <script>
+    // ==========================================
+    // 基本設定・グローバル変数
+    // ==========================================
+    const TILE_SIZE = 50; 
+    const CHUNK_RENDER_RADIUS = 3; 
+    
+    const BUILDING_COLORS = ['#707070', '#5c5043', '#474c52', '#615b52', '#3d3d3d'];
+
+    let scene, camera, renderer;
+    let chunks = new Map();
+
+    // パフォーマンスキャッシュ用変数
+    let cachedColliders = [];
+    let cachedStreetLights = [];
+    let lastChunkX = null;
+    let lastChunkZ = null;
+
+    // 天体システム用変数 (昼夜サイクル約3分ずつ = 合計6分周期)
+    let skyGroup;
+    let sunMesh, moonMesh, starsPoints;
+    let gameTime = 0;
+    const CYCLE_DURATION = 360; 
+
+    const player = {
+      x: 0, y: 2, z: 0,
+      vx: 0, vy: 0, vz: 0,
+      yaw: 0, pitch: 0,
+      isGrounded: false,
+      isFlying: false,
+      isDashing: false,
+      speedBase: 12,
+      flySpeed: 15,
+      radius: 1.0,
+      height: 2.0
+    };
+
+    const input = { moveX: 0, moveZ: 0, jumpHold: false, descendHold: false };
+
+    const sharedGeometries = {
+      box: new THREE.BoxGeometry(1, 1, 1),
+      cylinder: new THREE.CylinderGeometry(1, 1, 1, 8),
+      plane: new THREE.PlaneGeometry(1, 1)
+    };
+    
+    function createBuildingMaterial(wallColor) {
+      const c = document.createElement('canvas');
+      c.width = 128; c.height = 128;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = wallColor; ctx.fillRect(0, 0, 128, 128); 
+      ctx.fillStyle = '#111'; ctx.fillRect(10, 10, 44, 108); ctx.fillRect(74, 10, 44, 108); 
+      ctx.fillStyle = '#a8c6df'; ctx.fillRect(14, 14, 36, 100); ctx.fillRect(78, 14, 36, 100); 
+      const tex = new THREE.CanvasTexture(c);
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      return new THREE.MeshLambertMaterial({ color: 0xffffff, map: tex });
+    }
+
+    const baseBuildingMaterials = BUILDING_COLORS.map(color => {
+      return [
+        createBuildingMaterial(color), 
+        new THREE.MeshLambertMaterial({ color: color }) 
+      ];
+    });
+
+    function createCrosswalkTexture() {
+      const c = document.createElement('canvas');
+      c.width = 128; c.height = 128;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#444'; ctx.fillRect(0, 0, 128, 128);
+      ctx.fillStyle = '#ddd';
+      for(let i = 10; i < 128; i += 30) ctx.fillRect(10, i, 108, 15);
+      const tex = new THREE.CanvasTexture(c);
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      return tex;
+    }
+
+    const sharedMaterials = {
+      road: new THREE.MeshLambertMaterial({ color: 0x333333 }),
+      sidewalk: new THREE.MeshLambertMaterial({ color: 0x666666 }),
+      grass: new THREE.MeshLambertMaterial({ color: 0x3a5f2b }),
+      trunk: new THREE.MeshLambertMaterial({ color: 0x4a3b2c }),
+      crosswalk: new THREE.MeshLambertMaterial({ map: createCrosswalkTexture() }),
+      doorMaterial: new THREE.MeshLambertMaterial({ color: 0xddaa00, emissive: 0x221100 }),
+      pole: new THREE.MeshLambertMaterial({ color: 0x888888 }),
+      lightBox: new THREE.MeshLambertMaterial({ color: 0x222222 }),
+      redLight: new THREE.MeshBasicMaterial({ color: 0xff0000 }),
+      yellowLight: new THREE.MeshBasicMaterial({ color: 0xffff00 }),
+      greenLight: new THREE.MeshBasicMaterial({ color: 0x00ff00 })
+    };
+
+    // ==========================================
+    // 初期化処理
+    // ==========================================
+    function init() {
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x87CEEB);
+      scene.fog = new THREE.Fog(0x87CEEB, 200, 800); 
+
+      camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 1500);
+      camera.rotation.order = "YXZ";
+
+      renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+      document.body.appendChild(renderer.domElement);
+
+      const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+      scene.add(ambientLight);
+      const dirLight = new THREE.DirectionalLight(0xffffff, 0.5);
+      dirLight.position.set(100, 200, 50);
+      scene.add(dirLight);
+
+      setupSkyAndCelestial();
+      setupUI();
+      setupTouchAndMouse();
+      
+      // 初期プレイヤー位置を設定
+      player.x = 5;
+      player.z = 5;
+      player.y = 2;
+      updateChunksAndCache();
+
+      requestAnimationFrame(animate);
+    }
+
+    // ==========================================
+    // 天体・空システムの構築（雲なし、星フェードアウト）
+    // ==========================================
+    function setupSkyAndCelestial() {
+      skyGroup = new THREE.Group();
+      scene.add(skyGroup);
+
+      const sunGeo = new THREE.CircleGeometry(30, 32);
+      const sunMat = new THREE.MeshBasicMaterial({ color: 0xff7700 });
+      sunMesh = new THREE.Mesh(sunGeo, sunMat);
+      skyGroup.add(sunMesh);
+
+      const moonGeo = new THREE.CircleGeometry(25, 32);
+      const moonMat = new THREE.MeshBasicMaterial({ color: 0xeeeedd });
+      moonMesh = new THREE.Mesh(moonGeo, moonMat);
+      skyGroup.add(moonMesh);
+
+      const starCount = 300;
+      const starGeo = new THREE.BufferGeometry();
+      const starPositions = [];
+      for (let i = 0; i < starCount; i++) {
+        const u = Math.random();
+        const v = Math.random();
+        const theta = u * 2.0 * Math.PI;
+        const phi = Math.acos(2.0 * v - 1.0);
+        const r = 600;
+        const x = r * Math.sin(phi) * Math.cos(theta);
+        const y = r * Math.sin(phi) * Math.sin(theta);
+        const z = r * Math.cos(phi);
+        if (y > 0) {
+          starPositions.push(x, y, z);
+        }
+      }
+      starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPositions, 3));
+      const starMat = new THREE.PointsMaterial({ color: 0xffffff, size: 3.5, transparent: true, opacity: 0 });
+      starsPoints = new THREE.Points(starGeo, starMat);
+      skyGroup.add(starsPoints);
+    }
+
+    function updateCelestialSystem(dt) {
+      gameTime += dt;
+      const t = (gameTime % CYCLE_DURATION) / CYCLE_DURATION;
+      
+      skyGroup.position.copy(camera.position);
+
+      const angle = t * Math.PI * 2;
+      const radius = 550;
+
+      const sunX = Math.cos(angle) * radius;
+      const sunY = Math.sin(angle) * radius;
+      const sunZ = -300;
+      sunMesh.position.set(sunX, sunY, sunZ);
+      sunMesh.lookAt(camera.position);
+
+      const moonAngle = angle + Math.PI;
+      const moonX = Math.cos(moonAngle) * radius;
+      const moonY = Math.sin(moonAngle) * radius;
+      const moonZ = -300;
+      moonMesh.position.set(moonX, moonY, moonZ);
+      moonMesh.lookAt(camera.position);
+
+      let sunHeightRatio = sunY / radius; 
+      let dayFactor = Math.max(0, Math.min(1, (sunHeightRatio + 0.25) / 0.5));
+
+      const colDaySky = new THREE.Color(0x87CEEB);
+      const colNightSky = new THREE.Color(0x050518);
+      const currentSkyColor = new THREE.Color().lerpColors(colNightSky, colDaySky, dayFactor);
+
+      scene.background = currentSkyColor;
+      scene.fog.color = currentSkyColor;
+
+      let starOpacity = Math.max(0, Math.min(1, (0.35 - dayFactor) / 0.35));
+      starsPoints.material.opacity = starOpacity;
+
+      const lightsOn = (dayFactor < 0.3);
+      for (const sl of cachedStreetLights) {
+        if (sl) sl.intensity = lightsOn ? 1.8 : 0;
+      }
+    }
+
+    // ==========================================
+    // 入力・UI処理（最適化版）
+    // ==========================================
+    function setupUI() {
+      const btnDash = document.getElementById('btn-dash');
+      const btnJump = document.getElementById('btn-jump');
+      const btnDescend = document.getElementById('btn-descend');
+
+      // ダッシュボタン（速度上昇値 +0.72 -> 倍率1.72）
+      const handleDash = (e) => {
+        e.preventDefault();
+        player.isDashing = !player.isDashing;
+        btnDash.classList.toggle('btn-active-state', player.isDashing);
+      };
+      btnDash.addEventListener('pointerdown', handleDash);
+
+      // ジャンプ・飛行管理
+      let lastJumpTime = 0;
+      const handleJumpDown = (e) => {
+        e.preventDefault();
+        const now = performance.now();
+        input.jumpHold = true;
+        if (now - lastJumpTime < 300) {
+          player.isFlying = !player.isFlying;
+          btnJump.classList.toggle('btn-active-state', player.isFlying);
+          if (player.isFlying) player.vy = player.flySpeed;
+        } else {
+          if (player.isFlying) {
+            player.vy = player.flySpeed;
+          } else if (player.isGrounded) {
+            player.vy = 15;
+            player.isGrounded = false;
+          }
+        }
+        lastJumpTime = now;
+      };
+      const handleJumpUp = (e) => {
+        e.preventDefault();
+        input.jumpHold = false;
+      };
+      btnJump.addEventListener('pointerdown', handleJumpDown);
+      btnJump.addEventListener('pointerup', handleJumpUp);
+      btnJump.addEventListener('pointerleave', handleJumpUp);
+
+      // 降りるボタン
+      let descendTouchStartTime = 0;
+      const handleDescendDown = (e) => {
+        e.preventDefault();
+        input.descendHold = true;
+        descendTouchStartTime = performance.now();
+        btnDescend.classList.add('btn-active-state');
+      };
+      const handleDescendUp = (e) => {
+        e.preventDefault();
+        input.descendHold = false;
+        btnDescend.classList.remove('btn-active-state');
+        if (performance.now() - descendTouchStartTime < 250 && player.isFlying) {
+          player.isFlying = false;
+          btnJump.classList.remove('btn-active-state');
+        }
+      };
+      btnDescend.addEventListener('pointerdown', handleDescendDown);
+      btnDescend.addEventListener('pointerup', handleDescendUp);
+      btnDescend.addEventListener('pointerleave', handleDescendUp);
+
+      // ジョイスティック操作
+      const zone = document.getElementById('joystick-zone');
+      const knob = document.getElementById('joystick-knob');
+      let joyActive = false;
+      let zoneRect;
+      let activePointerId = null;
+
+      const updateJoystick = (clientX, clientY) => {
+        const dx = clientX - (zoneRect.left + zoneRect.width / 2);
+        const dy = clientY - (zoneRect.top + zoneRect.height / 2);
+        const distance = Math.min(Math.hypot(dx, dy), 40);
+        const angle = Math.atan2(dy, dx);
+        const nx = Math.cos(angle) * distance;
+        const ny = Math.sin(angle) * distance;
+        
+        knob.style.transform = `translate3d(${nx}px, ${ny}px, 0)`;
+        input.moveX = nx / 40;
+        input.moveZ = -ny / 40; 
+      };
+
+      zone.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        joyActive = true;
+        activePointerId = e.pointerId;
+        zoneRect = zone.getBoundingClientRect();
+        zone.setPointerCapture(e.pointerId);
+        updateJoystick(e.clientX, e.clientY);
+      });
+
+      zone.addEventListener('pointermove', (e) => {
+        if (!joyActive || e.pointerId !== activePointerId) return;
+        updateJoystick(e.clientX, e.clientY);
+      });
+
+      const endJoystick = (e) => {
+        if (e && e.pointerId !== activePointerId) return;
+        joyActive = false;
+        activePointerId = null;
+        knob.style.transform = `translate3d(0px, 0px, 0)`;
+        input.moveX = 0;
+        input.moveZ = 0;
+      };
+
+      zone.addEventListener('pointerup', endJoystick);
+      zone.addEventListener('pointercancel', endJoystick);
+    }
+
+    function setupTouchAndMouse() {
+      let lookActive = false, lastTouch = { x: 0, y: 0 }, touchId = null;
+
+      window.addEventListener('touchstart', (e) => {
+        for (let i = 0; i < e.touches.length; i++) {
+          let t = e.touches[i];
+          if (!t.target.classList.contains('ui-elem')) {
+            lookActive = true; touchId = t.identifier; lastTouch = { x: t.clientX, y: t.clientY }; break;
+          }
+        }
+      }, {passive: false});
+
+      window.addEventListener('touchmove', (e) => {
+        if (!lookActive) return;
+        for (let i = 0; i < e.touches.length; i++) {
+          let t = e.touches[i];
+          if (t.identifier === touchId) {
+            let dx = t.clientX - lastTouch.x; let dy = t.clientY - lastTouch.y;
+            player.yaw -= dx * 0.005; player.pitch -= dy * 0.005;
+            player.pitch = Math.max(-Math.PI/2 + 0.1, Math.min(Math.PI/2 - 0.1, player.pitch));
+            lastTouch = { x: t.clientX, y: t.clientY };
+          }
+        }
+      }, {passive: false});
+
+      window.addEventListener('touchend', (e) => {
+        for (let i = 0; i < e.changedTouches.length; i++) {
+          if (e.changedTouches[i].identifier === touchId) { lookActive = false; touchId = null; }
+        }
+      });
+
+      let mouseLook = false;
+      window.addEventListener('mousedown', (e) => {
+        if (!e.target.classList.contains('ui-elem')) { mouseLook = true; lastTouch = { x: e.clientX, y: e.clientY }; }
+      });
+      window.addEventListener('mousemove', (e) => {
+        if (mouseLook) {
+          let dx = e.clientX - lastTouch.x; let dy = e.clientY - lastTouch.y;
+          player.yaw -= dx * 0.005; player.pitch -= dy * 0.005;
+          player.pitch = Math.max(-Math.PI/2 + 0.1, Math.min(Math.PI/2 - 0.1, player.pitch));
+          lastTouch = { x: e.clientX, y: e.clientY };
+        }
+      });
+      window.addEventListener('mouseup', () => mouseLook = false);
+      window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      });
+    }
+
+    // ==========================================
+    // オブジェクト生成とチャンク管理
+    // ==========================================
+    function hash(x, z) {
+      let n = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453123;
+      return n - Math.floor(n);
+    }
+    
+    function getPRNG(seed) {
+      return function() {
+        seed = Math.sin(seed) * 10000;
+        return seed - Math.floor(seed);
+      };
+    }
+
+    function createTrafficLight() {
+      const lightGroup = new THREE.Group();
+      const pole = new THREE.Mesh(sharedGeometries.cylinder, sharedMaterials.pole);
+      pole.scale.set(0.2, 8, 0.2); pole.position.set(0, 4, 0);
+      const lightBox = new THREE.Mesh(sharedGeometries.box, sharedMaterials.lightBox);
+      lightBox.scale.set(3, 1, 1); lightBox.position.set(1.5, 8, 0);
+      const rl = new THREE.Mesh(sharedGeometries.cylinder, sharedMaterials.redLight);
+      rl.rotation.x = Math.PI/2; rl.scale.set(0.3, 0.1, 0.3); rl.position.set(0.5, 8, 0.55);
+      const yl = new THREE.Mesh(sharedGeometries.cylinder, sharedMaterials.yellowLight);
+      yl.rotation.x = Math.PI/2; yl.scale.set(0.3, 0.1, 0.3); yl.position.set(1.5, 8, 0.55);
+      const gl = new THREE.Mesh(sharedGeometries.cylinder, sharedMaterials.greenLight);
+      gl.rotation.x = Math.PI/2; gl.scale.set(0.3, 0.1, 0.3); gl.position.set(2.5, 8, 0.55);
+
+      lightGroup.add(pole, lightBox, rl, yl, gl);
+      return lightGroup;
+    }
+
+    function createBenchMesh() {
+      const benchGroup = new THREE.Group();
+      const seat = new THREE.Mesh(sharedGeometries.box, sharedMaterials.trunk);
+      seat.scale.set(3, 0.2, 1); seat.position.set(0, 0.5, 0);
+      const back = new THREE.Mesh(sharedGeometries.box, sharedMaterials.trunk);
+      back.scale.set(3, 1, 0.2); back.position.set(0, 1.1, -0.4);
+      const leg1 = new THREE.Mesh(sharedGeometries.box, sharedMaterials.pole);
+      leg1.scale.set(0.2, 0.5, 1); leg1.position.set(-1.2, 0.25, 0);
+      const leg2 = new THREE.Mesh(sharedGeometries.box, sharedMaterials.pole);
+      leg2.scale.set(0.2, 0.5, 1); leg2.position.set(1.2, 0.25, 0);
+      benchGroup.add(seat, back, leg1, leg2);
+      return benchGroup;
+    }
+
+    function createSwingGroup() {
+      const swingGroup = new THREE.Group();
+      const pole1 = new THREE.Mesh(sharedGeometries.cylinder, sharedMaterials.pole);
+      pole1.scale.set(0.15, 6, 0.15); pole1.position.set(-3, 3, 0);
+      const pole2 = new THREE.Mesh(sharedGeometries.cylinder, sharedMaterials.pole);
+      pole2.scale.set(0.15, 6, 0.15); pole2.position.set(3, 3, 0);
+      const topBar = new THREE.Mesh(sharedGeometries.cylinder, sharedMaterials.pole);
+      topBar.scale.set(0.15, 6.2, 0.15); topBar.rotation.z = Math.PI/2; topBar.position.set(0, 6, 0);
+      swingGroup.add(pole1, pole2, topBar);
+      
+      const seatXs = [-1.2, 1.2];
+      seatXs.forEach(sx => {
+        const seat = new THREE.Mesh(sharedGeometries.box, sharedMaterials.trunk);
+        seat.scale.set(1.5, 0.2, 0.8); seat.position.set(sx, 1.5, 0);
+        const chain1 = new THREE.Mesh(sharedGeometries.cylinder, sharedMaterials.pole);
+        chain1.scale.set(0.03, 4.5, 0.03); chain1.position.set(sx - 0.6, 3.75, 0);
+        const chain2 = new THREE.Mesh(sharedGeometries.cylinder, sharedMaterials.pole);
+        chain2.scale.set(0.03, 4.5, 0.03); chain2.position.set(sx + 0.6, 3.75, 0);
+        swingGroup.add(seat, chain1, chain2);
+      });
+      return swingGroup;
+    }
+
+    function createStreetLight() {
+      const group = new THREE.Group();
+      const pole = new THREE.Mesh(sharedGeometries.cylinder, sharedMaterials.pole);
+      pole.scale.set(0.15, 7, 0.15); pole.position.set(0, 3.5, 0);
+      
+      const arm = new THREE.Mesh(sharedGeometries.box, sharedMaterials.pole);
+      arm.scale.set(0.15, 0.15, 1.5); arm.position.set(0, 7, 0.75);
+
+      const lamp = new THREE.Mesh(sharedGeometries.box, sharedMaterials.lightBox);
+      lamp.scale.set(0.6, 0.3, 0.6); lamp.position.set(0, 6.85, 1.5);
+
+      const pLight = new THREE.PointLight(0xffaa44, 0, 25);
+      pLight.position.set(0, 6.5, 1.5);
+      group.add(pole, arm, lamp, pLight);
+      group.userData.pointLight = pLight;
+      return group;
+    }
+
+    function createChunk(cx, cz) {
+      const chunkGroup = new THREE.Group();
+      const colliders = []; 
+      const streetLightsInChunk = [];
+      const worldX = cx * TILE_SIZE;
+      const worldZ = cz * TILE_SIZE;
+
+      const road = new THREE.Mesh(sharedGeometries.plane, sharedMaterials.road);
+      road.rotation.x = -Math.PI / 2; road.scale.set(TILE_SIZE, TILE_SIZE, 1);
+      road.position.set(worldX, 0, worldZ);
+      chunkGroup.add(road);
+
+      const plotSize = 40, roadWidth = 10;
+      const isPark = hash(cx, cz) < 0.22;
+
+      const plotGround = new THREE.Mesh(sharedGeometries.box, isPark ? sharedMaterials.grass : sharedMaterials.sidewalk);
+      plotGround.scale.set(plotSize, 0.4, plotSize);
+      plotGround.position.set(worldX + roadWidth/2, 0.2, worldZ + roadWidth/2);
+      chunkGroup.add(plotGround);
+
+      if (isPark) {
+        const rnd = getPRNG(cx * 123.456 + cz * 789.012);
+        const placedItems = [];
+
+        function tryPlaceBench(placeFunc) {
+          for (let i = 0; i < 15; i++) {
+            const side = Math.floor(rnd() * 4);
+            let px, pz, rot;
+            if (side === 0) { pz = -16; px = (rnd() * 32) - 16; rot = 0; }
+            else if (side === 1) { pz = 16; px = (rnd() * 32) - 16; rot = Math.PI; }
+            else if (side === 2) { px = -16; pz = (rnd() * 32) - 16; rot = Math.PI/2; }
+            else if (side === 3) { px = 16; pz = (rnd() * 32) - 16; rot = -Math.PI/2; }
+
+            let overlap = false;
+            for (const item of placedItems) {
+              if (Math.hypot(item.x - px, item.z - pz) < 2 + item.r) { overlap = true; break; }
+            }
+            if (!overlap) {
+              placeFunc(px, pz, rot);
+              placedItems.push({ x: px, z: pz, r: 2 });
+              return;
+            }
+          }
+        }
+
+        const numBenches = Math.floor(rnd() * 4) + 3;
+        for (let i = 0; i < numBenches; i++) {
+          tryPlaceBench((px, pz, rot) => {
+            const bench = createBenchMesh();
+            const wX = worldX + roadWidth/2 + px;
+            const wZ = worldZ + roadWidth/2 + pz;
+            bench.position.set(wX, 0.4, wZ);
+            bench.rotation.y = rot;
+            chunkGroup.add(bench);
+            
+            let w = 3.2/2, d = 1.2/2;
+            if (rot === Math.PI/2 || rot === -Math.PI/2) { w = 1.2/2; d = 3.2/2; }
+            colliders.push({ minX: wX - w, maxX: wX + w, minY: 0, maxY: 1.6, minZ: wZ - d, maxZ: wZ + d });
+          });
+        }
+
+        // 木の完全な当たり判定：幹と葉っぱ
+        for (let i = 0; i < 20; i++) {
+          const px = (rnd() * 24) - 12;
+          const pz = (rnd() * 24) - 12;
+          let overlap = false;
+          for (const item of placedItems) {
+            if (Math.hypot(item.x - px, item.z - pz) < 4 + item.r) { overlap = true; break; }
+          }
+          if (!overlap) {
+            const treeGroup = new THREE.Group();
+            const trunk = new THREE.Mesh(sharedGeometries.cylinder, sharedMaterials.trunk);
+            trunk.scale.set(0.5, 6, 0.5); 
+            trunk.position.set(0, 3, 0);
+            
+            const leaves1 = new THREE.Mesh(sharedGeometries.box, sharedMaterials.grass);
+            leaves1.scale.set(5.5, 4.5, 5.5);
+            leaves1.position.set(0, 6.5, 0);
+            
+            const leaves2 = new THREE.Mesh(sharedGeometries.box, sharedMaterials.grass);
+            leaves2.scale.set(3.5, 3, 3.5);
+            leaves2.position.set(0, 9.2, 0);
+
+            treeGroup.add(trunk, leaves1, leaves2);
+
+            const wX = worldX + roadWidth/2 + px;
+            const wZ = worldZ + roadWidth/2 + pz;
+            treeGroup.position.set(wX, 0.4, wZ);
+            chunkGroup.add(treeGroup);
+
+            colliders.push({ minX: wX - 0.5, maxX: wX + 0.5, minY: 0, maxY: 6.4, minZ: wZ - 0.5, maxZ: wZ + 0.5 });
+            colliders.push({ minX: wX - 2.8, maxX: wX + 2.8, minY: 4.5, maxY: 11.0, minZ: wZ - 2.8, maxZ: wZ + 2.8 });
+            
+            placedItems.push({ x: px, z: pz, r: 3 });
+            break;
+          }
+        }
+
+        function tryPlaceSwing(placeFunc) {
+          for (let i = 0; i < 15; i++) {
+            const px = (rnd() * 20) - 10, pz = (rnd() * 20) - 10;
+            const rot = Math.floor(rnd() * 2) * (Math.PI / 2);
+            let overlap = false;
+            for (const item of placedItems) {
+              if (Math.hypot(item.x - px, item.z - pz) < 5 + item.r) { overlap = true; break; }
+            }
+            if (!overlap) {
+              placeFunc(px, pz, rot);
+              placedItems.push({ x: px, z: pz, r: 5 });
+              return;
+            }
+          }
+        }
+
+        const numSwings = Math.floor(rnd() * 2) + 2; 
+        for (let i = 0; i < numSwings; i++) {
+          tryPlaceSwing((px, pz, rot) => {
+            const swing = createSwingGroup();
+            const wX = worldX + roadWidth/2 + px;
+            const wZ = worldZ + roadWidth/2 + pz;
+            swing.position.set(wX, 0, wZ);
+            swing.rotation.y = rot;
+            chunkGroup.add(swing);
+
+            let w = 6.4/2, d = 2.4/2;
+            if (rot === Math.PI/2 || rot === -Math.PI/2) { w = 2.4/2; d = 6.4/2; }
+            colliders.push({ minX: wX - w, maxX: wX + w, minY: 0, maxY: 6.2, minZ: wZ - d, maxZ: wZ + d });
+          });
+        }
+      } else {
+        const floors = Math.floor(hash(cx, cz + 1) * 9) + 15;
+        const bHeight = floors * 3;
+        const bWidth = 25 + Math.floor(hash(cx, cz + 2) * 8);
+        const bDepth = 25 + Math.floor(hash(cx, cz + 3) * 8);
+
+        const matIndex = Math.floor(hash(cx, cz + 4) * baseBuildingMaterials.length);
+        const mats = baseBuildingMaterials[matIndex];
+        
+        const texMat = mats[0].clone();
+        texMat.map = mats[0].map.clone();
+        texMat.map.needsUpdate = true;
+        texMat.map.repeat.set(bWidth/8, bHeight/4);
+        
+        const bMaterialArray = [
+          texMat, texMat, 
+          mats[1], mats[1], 
+          texMat, texMat  
+        ];
+
+        const building = new THREE.Mesh(sharedGeometries.box, bMaterialArray);
+        building.scale.set(bWidth, bHeight, bDepth);
+        const bx = worldX + roadWidth/2, bz = worldZ + roadWidth/2;
+        building.position.set(bx, bHeight/2 + 0.4, bz);
+        chunkGroup.add(building);
+
+        colliders.push({
+          minX: bx - bWidth/2, maxX: bx + bWidth/2,
+          minY: 0, maxY: bHeight + 0.4,
+          minZ: bz - bDepth/2, maxZ: bz + bDepth/2
+        });
+
+        // ビル入口（ドア）：テレポート機能を廃止し、固い当たり判定のみに変更
+        const door = new THREE.Mesh(sharedGeometries.box, sharedMaterials.doorMaterial);
+        door.scale.set(4, 5, 2);
+        const dx = bx, dz = bz + bDepth/2 + 0.5;
+        door.position.set(dx, 2.5, dz);
+        chunkGroup.add(door);
+
+        colliders.push({
+          minX: dx - 2, maxX: dx + 2,
+          minY: 0, maxY: 5,
+          minZ: dz - 1, maxZ: dz + 1
+        });
+      }
+
+      const ix = worldX - TILE_SIZE/2 + roadWidth/2;
+      const iz = worldZ - TILE_SIZE/2 + roadWidth/2;
+
+      if (hash(cx, cz + 5) < 0.5) {
+        const cw = new THREE.Mesh(sharedGeometries.plane, sharedMaterials.crosswalk);
+        cw.rotation.x = -Math.PI / 2; cw.scale.set(10, 5, 1);
+        cw.position.set(ix, 0.05, iz + 7.5);
+        chunkGroup.add(cw);
+      }
+
+      if (hash(cx, cz + 10) < 0.65) {
+        const lightGroup = createTrafficLight();
+        const cornerRnd = hash(cx, cz + 11);
+        let offsetX = 6, offsetZ = 6, rotY = Math.PI; 
+        
+        if (cornerRnd < 0.25) { offsetX = -6; offsetZ = -6; rotY = 0; } 
+        else if (cornerRnd < 0.5) { offsetX = 6; offsetZ = -6; rotY = -Math.PI/2; } 
+        else if (cornerRnd < 0.75) { offsetX = -6; offsetZ = 6; rotY = Math.PI/2; } 
+        
+        const pX = ix + offsetX;
+        const pZ = iz + offsetZ;
+        lightGroup.position.set(pX, 0, pZ);
+        lightGroup.rotation.y = rotY;
+        chunkGroup.add(lightGroup);
+
+        colliders.push({ minX: pX - 0.5, maxX: pX + 0.5, minY: 0, maxY: 8, minZ: pZ - 0.5, maxZ: pZ + 0.5 });
+      }
+
+      if (hash(cx, cz + 20) < 0.7) {
+        const slGroup = createStreetLight();
+        const rnd = getPRNG(cx * 55 + cz * 77);
+        const side = Math.floor(rnd() * 4);
+        
+        const pCenterX = worldX + roadWidth/2;
+        const pCenterZ = worldZ + roadWidth/2;
+        let wX = 0, wZ = 0, lRot = 0;
+        
+        if (side === 0) { 
+          wX = pCenterX - 18;
+          wZ = pCenterZ + (rnd() * 30 - 15);
+          lRot = -Math.PI / 2; 
+        } else if (side === 1) { 
+          wX = pCenterX + 18;
+          wZ = pCenterZ + (rnd() * 30 - 15);
+          lRot = Math.PI / 2; 
+        } else if (side === 2) { 
+          wZ = pCenterZ - 18;
+          wX = pCenterX + (rnd() * 30 - 15);
+          lRot = Math.PI; 
+        } else { 
+          wZ = pCenterZ + 18;
+          wX = pCenterX + (rnd() * 30 - 15);
+          lRot = 0; 
+        }
+
+        slGroup.position.set(wX, 0.4, wZ); 
+        slGroup.rotation.y = lRot;
+        chunkGroup.add(slGroup);
+
+        streetLightsInChunk.push(slGroup.userData.pointLight);
+        colliders.push({ minX: wX - 0.3, maxX: wX + 0.3, minY: 0, maxY: 7, minZ: wZ - 0.3, maxZ: wZ + 0.3 });
+      }
+
+      chunkGroup.userData.colliders = colliders;
+      chunkGroup.userData.streetLights = streetLightsInChunk;
+      scene.add(chunkGroup);
+      chunks.set(`${cx},${cz}`, chunkGroup);
+    }
+
+    function updateChunksAndCache() {
+      const pcx = Math.floor(player.x / TILE_SIZE + 0.5);
+      const pcz = Math.floor(player.z / TILE_SIZE + 0.5);
+
+      const activeKeys = new Set();
+      for (let x = -CHUNK_RENDER_RADIUS; x <= CHUNK_RENDER_RADIUS; x++) {
+        for (let z = -CHUNK_RENDER_RADIUS; z <= CHUNK_RENDER_RADIUS; z++) {
+          const cx = pcx + x, cz = pcz + z;
+          const key = `${cx},${cz}`;
+          activeKeys.add(key);
+          if (!chunks.has(key)) createChunk(cx, cz);
+        }
+      }
+
+      for (const [key, group] of chunks.entries()) {
+        if (!activeKeys.has(key)) {
+          scene.remove(group);
+          group.children.forEach(c => {
+            if(c.material && Array.isArray(c.material)) {
+              if (c.material[0].map) c.material[0].map.dispose();
+              c.material[0].dispose();
+            }
+          });
+          chunks.delete(key);
+        }
+      }
+
+      if (pcx !== lastChunkX || pcz !== lastChunkZ) {
+        lastChunkX = pcx;
+        lastChunkZ = pcz;
+        
+        cachedColliders = [];
+        cachedStreetLights = [];
+        for(let dx = -1; dx <= 1; dx++){
+          for(let dz = -1; dz <= 1; dz++){
+            const key = `${pcx+dx},${pcz+dz}`;
+            const chunk = chunks.get(key);
+            if(chunk) {
+              if(chunk.userData.colliders) cachedColliders.push(...chunk.userData.colliders);
+              if(chunk.userData.streetLights) cachedStreetLights.push(...chunk.userData.streetLights);
+            }
+          }
+        }
+      }
+    }
+
+    // ==========================================
+    // 物理・移動・衝突判定ループ
+    // ==========================================
+    const clock = new THREE.Clock();
+
+    function updatePhysics(dt) {
+      const speedMult = player.isDashing ? 1.72 : 1.0;
+      const currentSpeed = player.speedBase * speedMult;
+
+      const forward = new THREE.Vector3(0, 0, -1).applyAxisAngle(new THREE.Vector3(0, 1, 0), player.yaw);
+      const right = new THREE.Vector3(1, 0, 0).applyAxisAngle(new THREE.Vector3(0, 1, 0), player.yaw);
+
+      let targetVx = (forward.x * input.moveZ + right.x * input.moveX) * currentSpeed;
+      let targetVz = (forward.z * input.moveZ + right.z * input.moveX) * currentSpeed;
+
+      player.vx += (targetVx - player.vx) * 12 * dt;
+      player.vz += (targetVz - player.vz) * 12 * dt;
+
+      if (player.isFlying) {
+        if (input.jumpHold) player.vy = player.flySpeed;
+        else if (input.descendHold) player.vy = -player.flySpeed;
+        else player.vy *= 0.8;
+      } else {
+        player.vy -= 30 * dt;
+      }
+
+      player.y += player.vy * dt;
+      player.isGrounded = false;
+      
+      let pMinY = player.y - player.height;
+      let pMaxY = player.y;
+      
+      if (pMinY < 0) {
+        player.y = player.height;
+        player.vy = 0;
+        player.isGrounded = true;
+        if (player.isFlying) {
+          player.isFlying = false; document.getElementById('btn-jump').classList.remove('btn-active-state');
+        }
+      }
+
+      const colliders = cachedColliders;
+
+      for (const c of colliders) {
+        pMinY = player.y - player.height; pMaxY = player.y;
+        const pMinX = player.x - player.radius, pMaxX = player.x + player.radius;
+        const pMinZ = player.z - player.radius, pMaxZ = player.z + player.radius;
+        
+        if (pMaxX > c.minX && pMinX < c.maxX && pMaxZ > c.minZ && pMinZ < c.maxZ) {
+          if (pMaxY > c.minY && pMinY < c.maxY) {
+            const overlapY1 = pMaxY - c.minY;
+            const overlapY2 = c.maxY - pMinY;
+            
+            if (overlapY2 < overlapY1) {
+              player.y += overlapY2;
+              player.vy = 0;
+              player.isGrounded = true;
+              if (player.isFlying) {
+                player.isFlying = false; document.getElementById('btn-jump').classList.remove('btn-active-state');
+              }
+            } else {
+              player.y -= overlapY1;
+              player.vy = 0;
+            }
+          }
+        }
+      }
+
+      player.x += player.vx * dt;
+      player.z += player.vz * dt;
+      
+      for (const c of colliders) {
+        const pMinX = player.x - player.radius, pMaxX = player.x + player.radius;
+        const pMinZ = player.z - player.radius, pMaxZ = player.z + player.radius;
+        pMinY = player.y - player.height; pMaxY = player.y;
+        
+        if (pMaxY > c.minY && pMinY < c.maxY - 0.01) {
+          if (pMaxX > c.minX && pMinX < c.maxX && pMaxZ > c.minZ && pMinZ < c.maxZ) {
+            const overlapX1 = pMaxX - c.minX;
+            const overlapX2 = c.maxX - pMinX;
+            const overlapZ1 = pMaxZ - c.minZ;
+            const overlapZ2 = c.maxZ - pMinZ;
+            
+            const minX = Math.min(overlapX1, overlapX2);
+            const minZ = Math.min(overlapZ1, overlapZ2);
+            
+            if (minX < minZ) {
+              if (overlapX1 < overlapX2) player.x -= overlapX1; else player.x += overlapX2;
+            } else {
+              if (overlapZ1 < overlapZ2) player.z -= overlapZ1; else player.z += overlapZ2;
+            }
+          }
+        }
+      }
+
+      camera.position.set(player.x, player.y, player.z);
+      camera.rotation.set(player.pitch, player.yaw, 0);
+    }
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.1); 
+      
+      updateCelestialSystem(dt);
+      updatePhysics(dt);
+      updateChunksAndCache();
+      renderer.render(scene, camera);
+    }
+
+    init();
+  </script>
+</body>
+</html>
